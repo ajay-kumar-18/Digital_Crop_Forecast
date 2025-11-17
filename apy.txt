@@ -1,0 +1,130 @@
+# ======================
+# 1️⃣ Import Libraries
+# ======================
+from pyspark.sql import SparkSession
+from pyspark.ml.feature import VectorAssembler
+from pyspark.ml.regression import RandomForestRegressor
+from pyspark.ml.evaluation import RegressionEvaluator
+import pandas as pd
+import numpy as np
+import xgboost as xgb
+import lightgbm as lgb
+from sklearn.metrics import r2_score
+import matplotlib.pyplot as plt
+
+# ======================
+# 2️⃣ Start Spark Session
+# ======================
+spark = SparkSession.builder \
+    .appName("APY_ML_Comparison") \
+    .config("spark.hadoop.fs.defaultFS", "hdfs://localhost:9000") \
+    .getOrCreate()
+
+# ======================
+# 3️⃣ Load Data from HDFS
+# ======================
+path = "hdfs://localhost:9000/user/vinay/datasets/APY.csv"
+df = spark.read.csv(path, header=True, inferSchema=True)
+print("✅ Data loaded successfully! Rows:", df.count())
+df.show(5)
+
+# ======================
+# 4️⃣ Rename & Clean Columns
+# ======================
+df = df.toDF("State", "District", "Crop", "Crop_Year", "Season", "Area", "Production", "Yield")
+
+# Remove missing or zero values in numeric columns
+numeric_cols = ["Area", "Production"]
+label_col = "Yield"
+
+df = df.na.drop(subset=numeric_cols + [label_col])
+df = df.filter((df["Area"] > 0) & (df["Production"] > 0) & (df["Yield"] > 0))
+
+# ======================
+# 5️⃣ Feature Assembler
+# ======================
+assembler = VectorAssembler(inputCols=numeric_cols, outputCol="features")
+final_df = assembler.transform(df).select("features", label_col)
+
+# Split into train/test sets
+train_data, test_data = final_df.randomSplit([0.8, 0.2], seed=42)
+
+# ======================
+# 6️⃣ Random Forest (PySpark)
+# ======================
+rf = RandomForestRegressor(featuresCol="features", labelCol=label_col, numTrees=100)
+rf_model = rf.fit(train_data)
+rf_predictions = rf_model.transform(test_data)
+
+rf_eval = RegressionEvaluator(labelCol=label_col, predictionCol="prediction", metricName="r2")
+rf_r2 = rf_eval.evaluate(rf_predictions)
+print("\n===== Random Forest (PySpark) =====")
+print("R²:", rf_r2)
+
+# ======================
+# 7️⃣ Convert to Pandas
+# ======================
+pandas_df = df.select(numeric_cols + [label_col]).toPandas()
+X = pandas_df[numeric_cols].values
+y = pandas_df[label_col].values
+
+split = int(0.8 * len(X))
+X_train, X_test = X[:split], X[split:]
+y_train, y_test = y[:split], y[split:]
+
+# ======================
+# 8️⃣ XGBoost
+# ======================
+xgb_model = xgb.XGBRegressor(
+    n_estimators=200,
+    learning_rate=0.1,
+    max_depth=6,
+    subsample=0.8,
+    colsample_bytree=0.8,
+    random_state=42
+)
+xgb_model.fit(X_train, y_train)
+xgb_preds = xgb_model.predict(X_test)
+xgb_r2 = r2_score(y_test, xgb_preds)
+print("\n===== XGBoost =====")
+print("R²:", xgb_r2)
+
+# ======================
+# 9️⃣ LightGBM
+# ======================
+lgb_train = lgb.Dataset(X_train, y_train)
+params = {
+    "objective": "regression",
+    "metric": "rmse",
+    "num_leaves": 31,
+    "learning_rate": 0.05,
+    "feature_fraction": 0.9
+}
+lgb_model = lgb.train(params, lgb_train, num_boost_round=200)
+lgb_preds = lgb_model.predict(X_test)
+lgb_r2 = r2_score(y_test, lgb_preds)
+print("\n===== LightGBM =====")
+print("R²:", lgb_r2)
+
+# ======================
+# 🔟 R² Comparison Plot
+# ======================
+models = ["RandomForest", "XGBoost", "LightGBM"]
+r2s = [rf_r2, xgb_r2, lgb_r2]
+
+plt.figure(figsize=(6,5))
+plt.bar(models, r2s, color=["skyblue", "lightgreen", "salmon"])
+plt.title("R² Comparison Between Models (APY.csv)")
+plt.ylabel("R² Score")
+plt.ylim(0, 1)
+plt.tight_layout()
+plt.show()
+
+# (Optional) Save the plot
+plt.savefig("C:/Users/vinay/Downloads/apy_r2_comparison.png")
+print("📊 Plot saved to C:/Users/vinay/Downloads/apy_r2_comparison.png")
+
+# ======================
+# 🔚 Stop Spark
+# ======================
+spark.stop()
